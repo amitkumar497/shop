@@ -1,5 +1,17 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  getRedirectResult,
+  onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  updateProfile,
+  type User as FirebaseUser,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -15,7 +27,8 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, googleProvider } from '../firebase/client';
+import { auth, authPersistenceReady, db, googleProvider } from '../firebase/client';
+import { formatFirebaseAuthError, shouldUseAuthRedirectFallback } from '../firebase/authErrors';
 import { handleFirestoreError, OperationType } from '../firebase/errorHandling';
 import {
   ADMIN_EMAIL,
@@ -91,10 +104,39 @@ function toIsoString(value: unknown): string {
   return new Date().toISOString();
 }
 
+const VIEW_PATHS: Record<AppView, string> = {
+  home: '/',
+  categories: '/categories',
+  wishlist: '/wishlist',
+  cart: '/cart',
+  account: '/account',
+  login: '/login',
+  seller: '/seller',
+  driver: '/driver',
+  admin: '/admin',
+};
+
+function resolveViewFromLocation(): AppView {
+  try {
+    if (window.location.hash === '#admin') return 'admin';
+    const path = window.location.pathname.replace(/\/+$/, '') || '/';
+    const matched = (Object.entries(VIEW_PATHS) as [AppView, string][]).find(
+      ([, p]) => p === path
+    );
+    return matched ? matched[0] : 'home';
+  } catch {
+    return 'home';
+  }
+}
+
 interface FreshKartContextValue {
   activeView: AppView;
   navigate: (view: AppView) => void;
   authReady: boolean;
+  authBusy: boolean;
+  authError: string | null;
+  clearAuthError: () => void;
+  needsEmailVerification: boolean;
   firebaseUser: FirebaseUser | null;
   currentUser: UserProfile | null;
   isSignedInSession: boolean;
@@ -123,6 +165,11 @@ interface FreshKartContextValue {
   showToast: (text: string, tone?: 'success' | 'error' | 'info') => void;
   // Firebase Auth actions
   signInWithGoogle: () => Promise<void>;
+  signUpWithEmail: (input: { displayName: string; email: string; password: string }) => Promise<void>;
+  signInWithEmail: (input: { email: string; password: string }) => Promise<void>;
+  resendVerificationEmail: () => Promise<void>;
+  refreshVerificationStatus: () => Promise<void>;
+  sendPasswordReset: (email: string) => Promise<void>;
   signOutUser: () => Promise<void>;
   updateCurrentProfile: (updates: { displayName: string; phone?: string }) => Promise<void>;
   // Shopping actions
@@ -178,8 +225,11 @@ const FreshKartContext = createContext<FreshKartContextValue | null>(null);
 
 export const FreshKartProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [shell, setShell] = useState<PersistedClientShellState>(() => loadClientShellState());
-  const [activeView, setActiveView] = useState<AppView>('home');
+  const [activeView, setActiveView] = useState<AppView>(() => resolveViewFromLocation());
   const [authReady, setAuthReady] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [needsEmailVerification, setNeedsEmailVerification] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [authProfile, setAuthProfile] = useState<UserProfile | null>(null);
 
@@ -203,6 +253,8 @@ export const FreshKartProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     tone: 'success' | 'error' | 'info';
   } | null>(null);
 
+  const clearAuthError = useCallback(() => setAuthError(null), []);
+
   const showToast = useCallback((text: string, tone: 'success' | 'error' | 'info' = 'success') => {
     setToastMessage({ text, tone });
   }, []);
@@ -221,119 +273,166 @@ export const FreshKartProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [shell]);
 
-  // Real Firebase Auth listener — strictly Firebase Authentication (zero demo users)
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      if (!user) {
-        setAuthProfile(null);
-        setUsers([]);
-        setOrders([]);
-        setAddresses([]);
-        setAuthReady(true);
-        return;
-      }
+  const syncVerifiedUserProfile = useCallback(async (user: FirebaseUser): Promise<UserProfile> => {
+    const userRef = doc(db, 'users', user.uid);
+    const contactRef = doc(db, 'users', user.uid, 'private', 'contact');
+    const [snap, contactSnap] = await Promise.all([getDoc(userRef), getDoc(contactRef)]);
+    const isBootstrapAdmin =
+      user.email?.toLowerCase() === ADMIN_EMAIL && user.emailVerified;
 
-      try {
-        const userRef = doc(db, 'users', user.uid);
-        const contactRef = doc(db, 'users', user.uid, 'private', 'contact');
-        const [snap, contactSnap] = await Promise.all([getDoc(userRef), getDoc(contactRef)]);
-        const isBootstrapAdmin =
-          user.email?.toLowerCase() === ADMIN_EMAIL && user.emailVerified;
+    if (!snap.exists()) {
+      const nowIso = new Date().toISOString();
+      const role: UserRole = isBootstrapAdmin ? 'super_admin' : 'customer';
+      const displayName =
+        user.displayName ||
+        (isBootstrapAdmin ? 'Amardeep (Super Admin)' : user.email?.split('@')[0] || 'FreshKart Member');
+      const phone = isBootstrapAdmin ? ADMIN_PHONE : '';
 
-        let resolvedProfile: UserProfile;
+      await setDoc(userRef, {
+        uid: user.uid,
+        displayName,
+        role,
+        accountStatus: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(contactRef, {
+        uid: user.uid,
+        email: user.email || '',
+        phone,
+        updatedAt: serverTimestamp(),
+      });
 
-        if (!snap.exists()) {
-          const nowIso = new Date().toISOString();
-          const role: UserRole = isBootstrapAdmin ? 'super_admin' : 'customer';
-          const displayName =
-            user.displayName ||
-            (isBootstrapAdmin ? 'Amardeep (Super Admin)' : user.email?.split('@')[0] || 'FreshKart Member');
-          const phone = isBootstrapAdmin ? ADMIN_PHONE : '';
+      return {
+        uid: user.uid,
+        displayName,
+        email: user.email || '',
+        phone,
+        role,
+        accountStatus: 'active',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+    }
 
-          await setDoc(userRef, {
-            uid: user.uid,
-            displayName,
-            role,
-            accountStatus: 'active',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          await setDoc(contactRef, {
-            uid: user.uid,
-            email: user.email || '',
-            phone,
-            updatedAt: serverTimestamp(),
-          });
+    const data = snap.data() as Record<string, unknown>;
+    const contactData = contactSnap.exists()
+      ? (contactSnap.data() as Record<string, unknown>)
+      : {};
+    let role = (data.role as UserRole) || 'customer';
+    let phone = typeof contactData.phone === 'string' ? contactData.phone : '';
 
-          resolvedProfile = {
-            uid: user.uid,
-            displayName,
-            email: user.email || '',
-            phone,
-            role,
-            accountStatus: 'active',
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-        } else {
-          const data = snap.data() as Record<string, unknown>;
-          const contactData = contactSnap.exists()
-            ? (contactSnap.data() as Record<string, unknown>)
-            : {};
-          let role = (data.role as UserRole) || 'customer';
-          let phone = typeof contactData.phone === 'string' ? contactData.phone : '';
+    if (isBootstrapAdmin && role !== 'super_admin') {
+      role = 'super_admin';
+      await updateDoc(userRef, {
+        role: 'super_admin',
+        accountStatus: 'active',
+        updatedAt: serverTimestamp(),
+      });
+    }
 
-          if (isBootstrapAdmin && role !== 'super_admin') {
-            role = 'super_admin';
-            await updateDoc(userRef, {
-              role: 'super_admin',
-              accountStatus: 'active',
-              updatedAt: serverTimestamp(),
-            });
-          }
+    if (isBootstrapAdmin && !phone) {
+      phone = ADMIN_PHONE;
+      await setDoc(
+        contactRef,
+        {
+          uid: user.uid,
+          email: user.email || '',
+          phone,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
 
-          if (isBootstrapAdmin && !phone) {
-            phone = ADMIN_PHONE;
-            await setDoc(
-              contactRef,
-              {
-                uid: user.uid,
-                email: user.email || '',
-                phone,
-                updatedAt: serverTimestamp(),
-              },
-              { merge: true }
-            );
-          }
-
-          resolvedProfile = {
-            uid: user.uid,
-            displayName: (data.displayName as string) || user.displayName || 'FreshKart Member',
-            email: (contactData.email as string) || user.email || '',
-            phone,
-            role,
-            accountStatus: (data.accountStatus as AccountStatus) || 'active',
-            storeId: typeof data.storeId === 'string' ? data.storeId : undefined,
-            isOnline: typeof data.isOnline === 'boolean' ? data.isOnline : undefined,
-            createdAt: toIsoString(data.createdAt),
-            updatedAt: toIsoString(data.updatedAt),
-          };
-        }
-
-        setAuthProfile(resolvedProfile);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
-      } finally {
-        setAuthReady(true);
-      }
-    });
-    return unsub;
+    return {
+      uid: user.uid,
+      displayName: (data.displayName as string) || user.displayName || 'FreshKart Member',
+      email: (contactData.email as string) || user.email || '',
+      phone,
+      role,
+      accountStatus: (data.accountStatus as AccountStatus) || 'active',
+      storeId: typeof data.storeId === 'string' ? data.storeId : undefined,
+      isOnline: typeof data.isOnline === 'boolean' ? data.isOnline : undefined,
+      createdAt: toIsoString(data.createdAt),
+      updatedAt: toIsoString(data.updatedAt),
+    };
   }, []);
 
-  // Public one-time fetch for storefront shell when unauthenticated (allowed by firestore.rules)
+  // Complete any Google redirect sign-in on mobile/standalone browsers
   useEffect(() => {
-    if (!authReady || firebaseUser) return;
+    let active = true;
+    void authPersistenceReady
+      .then(() => getRedirectResult(auth))
+      .then((res) => {
+        if (!active || !res?.user) return;
+        const isBootstrapAdmin =
+          res.user.email?.toLowerCase() === ADMIN_EMAIL && res.user.emailVerified;
+        showToast(`Signed in as ${res.user.displayName || res.user.email}`);
+        const nextView: AppView = isBootstrapAdmin ? 'admin' : 'account';
+        setActiveView(nextView);
+      })
+      .catch((err) => {
+        if (!active) return;
+        const formatted = formatFirebaseAuthError(err, window.location.hostname);
+        setAuthError(formatted.message);
+        showToast(formatted.message, 'error');
+      });
+    return () => {
+      active = false;
+    };
+  }, [showToast]);
+
+  // Real Firebase Auth listener — strictly Firebase Authentication (zero demo users)
+  useEffect(() => {
+    let unsub: (() => void) | undefined;
+    let cancelled = false;
+
+    void authPersistenceReady.then(() => {
+      if (cancelled) return;
+      unsub = onAuthStateChanged(auth, async (user) => {
+        setFirebaseUser(user);
+        if (!user) {
+          setAuthProfile(null);
+          setNeedsEmailVerification(false);
+          setUsers([]);
+          setOrders([]);
+          setAddresses([]);
+          setAuthReady(true);
+          return;
+        }
+
+        if (!user.emailVerified) {
+          setAuthProfile(null);
+          setNeedsEmailVerification(true);
+          setUsers([]);
+          setOrders([]);
+          setAddresses([]);
+          setAuthReady(true);
+          return;
+        }
+
+        setNeedsEmailVerification(false);
+        try {
+          const resolvedProfile = await syncVerifiedUserProfile(user);
+          setAuthProfile(resolvedProfile);
+        } catch (err) {
+          handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+        } finally {
+          setAuthReady(true);
+        }
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+  }, [syncVerifiedUserProfile]);
+
+  // Public one-time fetch for storefront shell when unauthenticated or awaiting email verification
+  useEffect(() => {
+    if (!authReady || (firebaseUser && firebaseUser.emailVerified)) return;
     let cancelled = false;
 
     const loadPublicCatalog = async () => {
@@ -377,7 +476,7 @@ export const FreshKartProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [authReady, firebaseUser]);
 
   const currentUser = useMemo(() => {
-    if (!firebaseUser) return null;
+    if (!firebaseUser || !firebaseUser.emailVerified) return null;
     if (authProfile && authProfile.uid === firebaseUser.uid) {
       return authProfile;
     }
@@ -603,23 +702,42 @@ export const FreshKartProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     firebaseUser?.email?.toLowerCase() === ADMIN_EMAIL &&
     currentUser?.role === 'super_admin';
 
-  // Direct #admin hash support (hidden entry point for Super Admin)
+  const syncUrlForView = useCallback((view: AppView) => {
+    try {
+      const targetPath = VIEW_PATHS[view] || '/';
+      if (window.location.pathname !== targetPath || window.location.hash === '#admin') {
+        window.history.pushState({ view }, '', targetPath);
+      }
+    } catch {
+      // ignore history errors in sandboxed frames
+    }
+  }, []);
+
+  // Direct #admin hash, path routing, and browser Back/Forward support
   useEffect(() => {
     if (!authReady) return;
-    const handleHash = () => {
-      if (window.location.hash !== '#admin') return;
-      if (isAuthorizedAdmin) {
-        setActiveView('admin');
-      } else if (!firebaseUser) {
-        setActiveView('login');
-      } else {
-        showToast('Access restricted.', 'error');
-        setActiveView('home');
+    const syncFromLocation = () => {
+      const requested = resolveViewFromLocation();
+      if (requested === 'admin') {
+        if (isAuthorizedAdmin) {
+          setActiveView('admin');
+        } else if (!firebaseUser || !firebaseUser.emailVerified) {
+          setActiveView('login');
+        } else {
+          showToast('Access restricted.', 'error');
+          setActiveView('home');
+        }
+        return;
       }
+      setActiveView(requested);
     };
-    handleHash();
-    window.addEventListener('hashchange', handleHash);
-    return () => window.removeEventListener('hashchange', handleHash);
+    syncFromLocation();
+    window.addEventListener('hashchange', syncFromLocation);
+    window.addEventListener('popstate', syncFromLocation);
+    return () => {
+      window.removeEventListener('hashchange', syncFromLocation);
+      window.removeEventListener('popstate', syncFromLocation);
+    };
   }, [authReady, firebaseUser, isAuthorizedAdmin, showToast]);
 
   const navigate = useCallback(
@@ -627,6 +745,7 @@ export const FreshKartProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (view === 'admin' && !isAuthorizedAdmin) {
         if (!firebaseUser) {
           setActiveView('login');
+          syncUrlForView('login');
         } else {
           showToast('Access restricted.', 'error');
         }
@@ -637,36 +756,195 @@ export const FreshKartProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!canRoleAccessView(role, view)) {
         showToast('Access restricted for your current role. Sign in with an authorized account.', 'error');
         setActiveView(view);
+        syncUrlForView(view);
         window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
       setActiveView(view);
+      syncUrlForView(view);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
-    [currentUser?.role, firebaseUser, isAuthorizedAdmin, showToast]
+    [currentUser?.role, firebaseUser, isAuthorizedAdmin, showToast, syncUrlForView]
   );
 
   const signInWithGoogle = useCallback(async () => {
+    setAuthError(null);
+    setAuthBusy(true);
     try {
+      await authPersistenceReady;
       const res = await signInWithPopup(auth, googleProvider);
-      const isBootstrapAdmin = res.user.email?.toLowerCase() === ADMIN_EMAIL;
+      const isBootstrapAdmin =
+        res.user.email?.toLowerCase() === ADMIN_EMAIL && res.user.emailVerified;
       showToast(`Signed in as ${res.user.displayName || res.user.email}`);
-      setActiveView(isBootstrapAdmin ? 'admin' : 'account');
+      const nextView: AppView = isBootstrapAdmin ? 'admin' : 'account';
+      setActiveView(nextView);
+      syncUrlForView(nextView);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Google Sign-In was cancelled or failed.';
-      showToast(message, 'error');
+      const formatted = formatFirebaseAuthError(err, window.location.hostname);
+      const inIframe = (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
+      if (shouldUseAuthRedirectFallback(formatted.code, inIframe, navigator.userAgent)) {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectErr) {
+          const redirectFormatted = formatFirebaseAuthError(redirectErr, window.location.hostname);
+          setAuthError(redirectFormatted.message);
+          showToast(redirectFormatted.message, 'error');
+          return;
+        }
+      }
+      setAuthError(formatted.message);
+      showToast(formatted.message, 'error');
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [showToast, syncUrlForView]);
+
+  const signUpWithEmail = useCallback(
+    async (input: { displayName: string; email: string; password: string }) => {
+      setAuthError(null);
+      setAuthBusy(true);
+      try {
+        await authPersistenceReady;
+        const cleanName = input.displayName.trim().slice(0, 100);
+        const cred = await createUserWithEmailAndPassword(
+          auth,
+          input.email.trim(),
+          input.password
+        );
+        if (cleanName) {
+          await updateProfile(cred.user, { displayName: cleanName });
+        }
+        await sendEmailVerification(cred.user);
+        setNeedsEmailVerification(true);
+        showToast('Account created! Check your email for a verification link.', 'info');
+      } catch (err) {
+        const formatted = formatFirebaseAuthError(err, window.location.hostname);
+        setAuthError(formatted.message);
+        showToast(formatted.message, 'error');
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [showToast]
+  );
+
+  const signInWithEmail = useCallback(
+    async (input: { email: string; password: string }) => {
+      setAuthError(null);
+      setAuthBusy(true);
+      try {
+        await authPersistenceReady;
+        const cred = await signInWithEmailAndPassword(
+          auth,
+          input.email.trim(),
+          input.password
+        );
+        if (!cred.user.emailVerified) {
+          setNeedsEmailVerification(true);
+          showToast('Please verify your email address before continuing.', 'info');
+          return;
+        }
+        const isBootstrapAdmin =
+          cred.user.email?.toLowerCase() === ADMIN_EMAIL && cred.user.emailVerified;
+        showToast(`Signed in as ${cred.user.displayName || cred.user.email}`);
+        const nextView: AppView = isBootstrapAdmin ? 'admin' : 'account';
+        setActiveView(nextView);
+        syncUrlForView(nextView);
+      } catch (err) {
+        const formatted = formatFirebaseAuthError(err, window.location.hostname);
+        setAuthError(formatted.message);
+        showToast(formatted.message, 'error');
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [showToast, syncUrlForView]
+  );
+
+  const resendVerificationEmail = useCallback(async () => {
+    if (!auth.currentUser) return;
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      await sendEmailVerification(auth.currentUser);
+      showToast('Verification email resent. Check your inbox and spam folder.', 'info');
+    } catch (err) {
+      const formatted = formatFirebaseAuthError(err, window.location.hostname);
+      setAuthError(formatted.message);
+      showToast(formatted.message, 'error');
+    } finally {
+      setAuthBusy(false);
     }
   }, [showToast]);
+
+  const refreshVerificationStatus = useCallback(async () => {
+    if (!auth.currentUser) return;
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      await auth.currentUser.reload();
+      await auth.currentUser.getIdToken(true);
+      const refreshedUser = auth.currentUser;
+      setFirebaseUser(refreshedUser);
+      if (refreshedUser.emailVerified) {
+        setNeedsEmailVerification(false);
+        const resolved = await syncVerifiedUserProfile(refreshedUser);
+        setAuthProfile(resolved);
+        const isBootstrapAdmin =
+          refreshedUser.email?.toLowerCase() === ADMIN_EMAIL && refreshedUser.emailVerified;
+        showToast('Email verified! Welcome to FreshKart.');
+        const nextView: AppView = isBootstrapAdmin ? 'admin' : 'account';
+        setActiveView(nextView);
+        syncUrlForView(nextView);
+      } else {
+        showToast('Email is not verified yet. Click the link in your inbox first.', 'info');
+      }
+    } catch (err) {
+      const formatted = formatFirebaseAuthError(err, window.location.hostname);
+      setAuthError(formatted.message);
+      showToast(formatted.message, 'error');
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [showToast, syncUrlForView, syncVerifiedUserProfile]);
+
+  const sendPasswordReset = useCallback(
+    async (email: string) => {
+      setAuthError(null);
+      setAuthBusy(true);
+      try {
+        await sendPasswordResetEmail(auth, email.trim());
+        showToast('Password reset link sent to your email.', 'info');
+      } catch (err) {
+        const formatted = formatFirebaseAuthError(err, window.location.hostname);
+        setAuthError(formatted.message);
+        showToast(formatted.message, 'error');
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [showToast]
+  );
 
   const signOutUser = useCallback(async () => {
     await signOut(auth);
     setAuthProfile(null);
+    setNeedsEmailVerification(false);
+    setAuthError(null);
     setUsers([]);
     setOrders([]);
     setAddresses([]);
     showToast('Signed out cleanly.', 'info');
     setActiveView('home');
-  }, [showToast]);
+    syncUrlForView('home');
+  }, [showToast, syncUrlForView]);
 
   const updateCurrentProfile = useCallback(
     async (updates: { displayName: string; phone?: string }) => {
@@ -1557,6 +1835,10 @@ export const FreshKartProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     activeView,
     navigate,
     authReady,
+    authBusy,
+    authError,
+    clearAuthError,
+    needsEmailVerification,
     firebaseUser,
     currentUser,
     isSignedInSession: Boolean(currentUser),
@@ -1584,6 +1866,11 @@ export const FreshKartProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     toastMessage,
     showToast,
     signInWithGoogle,
+    signUpWithEmail,
+    signInWithEmail,
+    resendVerificationEmail,
+    refreshVerificationStatus,
+    sendPasswordReset,
     signOutUser,
     updateCurrentProfile,
     addToCart,

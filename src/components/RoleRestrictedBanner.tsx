@@ -9,7 +9,15 @@ interface RoleRestrictedBannerProps {
 export const RoleRestrictedBanner: React.FC<RoleRestrictedBannerProps> = ({
   requiredRoleLabel,
 }) => {
-  const { currentUser, navigate } = useFreshKart();
+  const { authReady, currentUser, navigate } = useFreshKart();
+
+  if (!authReady) {
+    return (
+      <main className="max-w-xl mx-auto px-4 py-14 text-center text-sm text-stone-600">
+        Verifying your Firebase Authentication session...
+      </main>
+    );
+  }
 
   return (
     <main className="max-w-xl mx-auto px-4 py-14">

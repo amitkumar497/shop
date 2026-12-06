@@ -26,6 +26,7 @@ export const CartCheckoutView: React.FC = () => {
     removeFromCart,
     placeCodOrder,
     signInWithGoogle,
+    needsEmailVerification,
     showToast,
   } = useFreshKart();
 
@@ -542,15 +543,36 @@ export const CartCheckoutView: React.FC = () => {
             {!currentUser ? (
               <div className="p-4 rounded-xl bg-orange-50 border border-orange-200 space-y-3">
                 <p className="text-xs font-semibold text-orange-950">
-                  Firebase Sign-In required to place a Cash on Delivery order
+                  {needsEmailVerification
+                    ? 'Please verify your email address to place a Cash on Delivery order'
+                    : 'Firebase Sign-In required to place a Cash on Delivery order'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => void signInWithGoogle()}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold transition-colors"
-                >
-                  Sign in with Google to Place COD Order
-                </button>
+                {needsEmailVerification ? (
+                  <button
+                    type="button"
+                    onClick={() => navigate('login')}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold transition-colors"
+                  >
+                    Verify Email to Continue
+                  </button>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void signInWithGoogle()}
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold transition-colors"
+                    >
+                      Sign in with Google
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigate('login')}
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 text-xs font-semibold transition-colors"
+                    >
+                      Sign in with Email
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <button

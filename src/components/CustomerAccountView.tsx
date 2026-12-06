@@ -19,6 +19,7 @@ import {
 
 export const CustomerAccountView: React.FC = () => {
   const {
+    authReady,
     navigate,
     currentUser,
     addresses,
@@ -54,6 +55,14 @@ export const CustomerAccountView: React.FC = () => {
     () => orders.filter((o) => o.customerId === currentUser?.uid),
     [currentUser?.uid, orders]
   );
+
+  if (!authReady) {
+    return (
+      <main className="max-w-xl mx-auto px-4 py-14 text-center text-sm text-stone-600">
+        Restoring your FreshKart session...
+      </main>
+    );
+  }
 
   if (!currentUser) {
     return (
