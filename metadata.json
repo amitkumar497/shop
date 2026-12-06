@@ -1,0 +1,8 @@
+{
+  "name": "FreshKart",
+  "description": "Mobile-first Cash-on-Delivery grocery marketplace connecting customers, local sellers, delivery drivers, and administrators.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
